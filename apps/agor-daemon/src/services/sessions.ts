@@ -548,6 +548,24 @@ export class SessionsService extends DrizzleService<Session, SessionUpdate, Sess
     if (Object.hasOwn(data, 'mcp_selection_explicit')) {
       throw new BadRequest('mcp_selection_explicit is server-managed');
     }
+    // Filter stale MCP server IDs before entering the create transaction.
+    // If a branch default references a server that was deleted, we drop the
+    // stale ID silently and async-heal the branch so future sessions succeed.
+    let resolvedMcpServerIds = explicitMcpServerIds;
+    if (explicitMcpServerIds && explicitMcpServerIds.length > 0) {
+      const existing = await new MCPServerRepository(this.db).findByIds(explicitMcpServerIds);
+      const existingSet = new Set(existing.map((s) => s.mcp_server_id));
+      const staleIds = explicitMcpServerIds.filter((id) => !existingSet.has(id));
+      if (staleIds.length > 0) {
+        console.warn(
+          `[Sessions] event=stale_mcp_ids_dropped branch_id=${String(data.branch_id ?? 'none')} dropped=${staleIds.join(',')}`
+        );
+        resolvedMcpServerIds = explicitMcpServerIds.filter((id) => existingSet.has(id));
+        if (data.branch_id) {
+          void this.pruneStaleMcpIdsFromBranch(String(data.branch_id), staleIds);
+        }
+      }
+    }
     const agenticTool = requireActiveAgenticTool(data.agentic_tool ?? 'claude-code');
     this.assertDeploymentToolConfigured(agenticTool);
     if (!(await isTenantAgenticToolEnabled(agenticTool, this.db))) {
@@ -693,10 +711,11 @@ export class SessionsService extends DrizzleService<Session, SessionUpdate, Sess
       // Omission preserves provenance: only defaults read here may be skipped.
       // Never accept a client-supplied "inherited" list or fall through to user
       // defaults after a configured branch list turns out to be entirely stale.
+      // resolvedMcpServerIds has stale IDs already removed by the pre-transaction filter.
       // Internal children copy their parent's links later; skipping defaults
       // is not a caller selection and must keep implicit global servers.
       const selectedMcpServerIds =
-        explicitMcpServerIds ?? (params?._skipMcpDefaults === true ? [] : undefined);
+        resolvedMcpServerIds ?? (params?._skipMcpDefaults === true ? [] : undefined);
       const user =
         selectedMcpServerIds === undefined && createdSession.created_by
           ? await new UsersRepository(scoped).findById(createdSession.created_by)
@@ -804,6 +823,24 @@ export class SessionsService extends DrizzleService<Session, SessionUpdate, Sess
     if (!branch) return;
 
     this.assertBranchFilesystemRecordUsable(branch);
+  }
+
+  private async pruneStaleMcpIdsFromBranch(branchId: string, staleIds: string[]): Promise<void> {
+    try {
+      const branch = await this.branchRepo.findById(branchId);
+      if (!branch?.mcp_server_ids?.length) return;
+      const staleSet = new Set(staleIds);
+      const pruned = branch.mcp_server_ids.filter((id) => !staleSet.has(id));
+      if (pruned.length === branch.mcp_server_ids.length) return;
+      await this.branchRepo.update(branchId, { mcp_server_ids: pruned });
+      console.warn(
+        `[Sessions] event=stale_mcp_ids_pruned branch_id=${branchId} removed=${staleIds.join(',')}`
+      );
+    } catch (err) {
+      console.warn(
+        `[Sessions] event=stale_mcp_ids_prune_failed branch_id=${branchId} err=${err instanceof Error ? err.message : String(err)}`
+      );
+    }
   }
 
   private assertBranchFilesystemRecordUsable(branch: Branch): void {
