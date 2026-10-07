@@ -102,6 +102,7 @@ import {
   MCP_CONNECT_ROUTE_PATHS,
   MCP_OAUTH_RETURN_ROUTE_PATHS,
   MCP_RECOVERY_ROUTE_PATHS,
+  NEW_SESSION_ROUTE_PATH,
   RBAC_POLICY_PROTOTYPE_ROUTE_PATH,
 } from './surfaces/surfaceRegistry';
 import { useWorkspaceSurfaceLifecycle } from './surfaces/useWorkspaceSurfaceLifecycle';
@@ -199,6 +200,11 @@ const loadArtifactFullscreenPage = cacheRouteLoader(
   () => import('./pages/ArtifactFullscreenPage'),
   (module) => ({ default: module.ArtifactFullscreenPage })
 );
+const loadNewSessionPage = cacheRouteLoader(
+  'new-session',
+  () => import('./pages/NewSessionPage'),
+  (module) => ({ default: module.NewSessionPage })
+);
 const loadMcpRecoveryPage = cacheRouteLoader(
   'mcp-recovery',
   () => import('./pages/MCPSlackRecoveryPage'),
@@ -250,6 +256,7 @@ const RbacPolicyPrototypePage = import.meta.env.DEV
 const AgorApp = lazy(loadAgorApp);
 const KnowledgePage = lazy(loadKnowledgePage);
 const ArtifactFullscreenPage = lazy(loadArtifactFullscreenPage);
+const NewSessionPage = lazy(loadNewSessionPage);
 const MCPSlackRecoveryPage = lazy(loadMcpRecoveryPage);
 const MCPOAuthConnectPage = lazy(loadMcpConnectPage);
 const MCPOAuthReturnPage = lazy(loadMcpOAuthReturnPage);
@@ -261,6 +268,7 @@ const routeModuleLoaders = {
   workspace: loadAgorApp,
   knowledge: loadKnowledgePage,
   'artifact-fullscreen': loadArtifactFullscreenPage,
+  'new-session': loadNewSessionPage,
   'mcp-recovery': loadMcpRecoveryPage,
   'mcp-connect': loadMcpConnectPage,
   'mcp-oauth-return': loadMcpOAuthReturnPage,
@@ -1926,6 +1934,10 @@ function AppContent() {
     />
   );
 
+  const newSessionElement = (
+    <NewSessionPage client={client} currentUser={currentUser} onLogout={logout} />
+  );
+
   const mcpRecoveryElement = <MCPSlackRecoveryPage client={client} />;
 
   const mcpConnectElement = <MCPOAuthConnectPage client={client} />;
@@ -2221,6 +2233,9 @@ function AppContent() {
             {ARTIFACT_FULLSCREEN_ROUTE_PATHS.map((path) => (
               <Route key={path} path={path} element={artifactFullscreenElement} />
             ))}
+
+            {/* Deep-link: artifact one-click branch+session creation. */}
+            <Route path={NEW_SESSION_ROUTE_PATH} element={newSessionElement} />
 
             {/* Mobile routes */}
             <Route
