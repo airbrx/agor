@@ -59,16 +59,36 @@ Locking a zone prevents moving and resizing it; it does not prevent renaming it 
 
 ### Zone layout
 
-The **layout** button in the zone toolbar chooses how the zone places its branches and cards:
+The **layout** button in the zone toolbar chooses how the zone shows its branches and cards:
 
-- **Free** (default): cards stay wherever they are dropped.
+- **List** (the default on this deployment): each branch is a compact row inside the zone, and the zone scrolls when there are more rows than fit.
+- **Free**: cards stay wherever they are dropped.
 - **Row**: cards line up side by side.
 - **Column**: cards stack in one column.
 - **Grid**: cards fill rows and columns. The zone's width sets how many columns fit, at least two.
 
+A zone that has never had its layout changed is a List.
+
+#### List
+
+A List zone keeps its own size and shows a row per branch: a status dot, the branch name, and its session count. Cards that are not branches stay where they are dropped, as in Free.
+
+- Click a row to show the branch's sessions, and click a session to open it.
+- **+** opens the branch's full card. The branch stays in the zone.
+- Drag a card into the zone to add its branch to the list. A branch that was just added shows at the top.
+- Drag a row onto another row to reorder the list. Branches you have placed this way stay below new arrivals.
+- Drag a row onto another zone to move the branch there, which runs that zone's trigger as dropping a card does. Drag it onto empty board to take it out of the zone; its card appears where you drop it.
+- **×** on a row (shown on hover) takes the branch out of the zone after a confirmation. Its card appears just below the zone.
+
+Switching a List zone to Free lays its branch cards out inside the zone, growing the zone if they need more room. Switching to Row, Column or Grid keeps the order the list showed.
+
+#### Row, Column and Grid
+
 In Row, Column and Grid, cards keep their natural height and their order. When an agent adds a session and a card grows, only the cards below it in the same column move. A card dropped into the zone joins at the end. To reorder, drag a card onto the slot where you want it; the other cards shift to make room. Drag a card out of the zone to take it out of the layout.
 
-These zones fit themselves to their cards, so they may overlap a nearby zone. Only a Grid's width can be resized. An empty zone stays tall enough for one card, so there is always room to drop one in. Switching back to **Free** keeps every card where it was shown. Agents can set a zone's layout with `agor_boards_update` (`layout: "free" | "row" | "column" | "grid"`).
+These zones fit themselves to their cards, so they may overlap a nearby zone. Only a Grid's width can be resized. An empty zone stays tall enough for one card, so there is always room to drop one in. Switching back to **Free** keeps every card where it was shown.
+
+Agents can set a zone's layout with `agor_boards_update` (`layout: "list" | "free" | "row" | "column" | "grid"`).
 
 ### How zone triggers work
 
