@@ -74,6 +74,7 @@ import './SessionCanvas.css';
 import type { ZoneLayout } from '@agor/core/types';
 import {
   isAutoZoneLayout,
+  planZoneListAsFree,
   ZONE_GRID_GAP,
   ZONE_MIN_HEIGHT,
   ZONE_MIN_WIDTH,
@@ -100,12 +101,14 @@ import { makeBoardReadySelector } from '../../store/boardPartitions';
 import {
   makeBoardObjectsForBoardSelector,
   makeSessionsForBranchSelector,
+  orderZoneMembers,
   selectBranchById,
   selectCardById,
   selectCommentById,
   selectMcpServerById,
   selectRepoById,
   selectUserById,
+  zoneMembersOf,
 } from '../../store/selectors';
 import type { AgenticToolOption } from '../../types';
 import {
@@ -158,6 +161,7 @@ import {
 } from './canvas/utils/entityPlacementReconciliation';
 import { getValidZoneParentId, sanitizeOrphanedNodeParents } from './canvas/utils/nodeParentUtils';
 import { ZoneTriggerModal } from './canvas/ZoneTriggerModal';
+import { readZoneWorktreeDrag, ZONE_WORKTREE_DRAG_MIME } from './canvas/ZoneWorktreeList';
 import { DEFAULT_BOARD_OBJECT_Z_INDEX, selectedZIndex } from './canvas/zOrder';
 import { applyZoneGridLayouts, autoLayoutOfZoneNode, zoneGridOrder } from './canvas/zoneGridLayout';
 import { createZoneTriggerSession } from './canvas/zoneTriggerSessionCreation';
@@ -417,6 +421,61 @@ const BranchNode = React.memo(
     );
   }
 );
+
+/**
+ * The full card of a branch pinned to a list zone, shown in a modal opened
+ * from its row. It reads the branch's sessions and the user map from the store
+ * itself, as BranchNode does, so streaming updates keep it live. The branch
+ * stays pinned: this only shows the card the row stands in for.
+ */
+const WorktreeCardModal = React.memo(
+  ({ data }: { data: Omit<BranchNodeData, 'onUnpin' | 'slotWidth'> }) => {
+    const sessionsSelector = useMemo(
+      () => makeSessionsForBranchSelector(data.branch.branch_id),
+      [data.branch.branch_id]
+    );
+    const sessions = useAgorStore(sessionsSelector) ?? EMPTY_SESSIONS;
+    const userById = useAgorStore(selectUserById);
+    return (
+      <BranchCard
+        branch={data.branch}
+        repo={data.repo}
+        sessions={sessions}
+        progressiveMountKey={data.boardId ?? 'no-board'}
+        userById={userById}
+        currentUserId={data.currentUserId}
+        selectedSessionId={data.selectedSessionId}
+        isActiveUrlTarget={data.isActiveUrlTarget}
+        onTaskClick={data.onTaskClick}
+        onSessionClick={data.onSessionClick}
+        onCreateSession={data.onCreateSession}
+        onForkSession={data.onForkSession}
+        onSpawnSession={data.onSpawnSession}
+        onArchiveOrDelete={data.onArchiveOrDelete}
+        onOpenSettings={data.onOpenSettings}
+        onOpenSessionSettings={data.onOpenSessionSettings}
+        onOpenTerminal={data.onOpenTerminal}
+        onStartEnvironment={data.onStartEnvironment}
+        onStopEnvironment={data.onStopEnvironment}
+        onViewLogs={data.onViewLogs}
+        onNukeEnvironment={data.onNukeEnvironment}
+        onExecuteScheduleNow={data.onExecuteScheduleNow}
+        isPinned={false}
+        client={data.client}
+        showDragHandle={false}
+      />
+    );
+  }
+);
+WorktreeCardModal.displayName = 'WorktreeCardModal';
+
+/**
+ * A guess at a branch card's height from its session count, for placing cards
+ * that are not on the canvas to be measured (a list zone switching to free).
+ * It only spaces the cards out; a low guess leaves two cards touching.
+ */
+const estimatedBranchCardHeight = (sessionCount: number) =>
+  Math.min(900, 200 + 44 * Math.max(0, sessionCount - 1));
 
 /** How long a card dragged out of an arranged zone stays out of its layout while its move saves. */
 const LEAVING_ZONE_GRACE_MS = 5000;
@@ -695,6 +754,15 @@ const SessionCanvasInner = forwardRef<SessionCanvasRef, SessionCanvasProps>(
     // Card modal state
     const [selectedCard, setSelectedCard] = useState<CardWithType | null>(null);
     const [cardModalOpen, setCardModalOpen] = useState(false);
+
+    // The branch whose full card is open from its row in a list zone. Mounted
+    // on demand and unmounted after the modal's exit, per the modal guidelines.
+    const [worktreeCardBranchId, setWorktreeCardBranchId] = useState<string | null>(null);
+    const [worktreeCardOpen, setWorktreeCardOpen] = useState(false);
+    const handleOpenWorktreeCard = useCallback((branchId: string) => {
+      setWorktreeCardBranchId(branchId);
+      setWorktreeCardOpen(true);
+    }, []);
 
     // Tool state for canvas annotations
     const [activeTool, setActiveTool] = useState<
@@ -1132,6 +1200,18 @@ const SessionCanvasInner = forwardRef<SessionCanvasRef, SessionCanvasProps>(
         (node) =>
           node.parentId === zoneId && (node.type === 'branchNode' || node.type === 'cardNode')
       );
+    // A list zone's branches are rows inside the zone, not canvas nodes: read them from the store, in the order shown.
+    const listMembersOf = (zoneId: string, order: readonly string[] | undefined) => {
+      const state = agorStore.getState();
+      return orderZoneMembers(
+        zoneMembersOf(
+          state.boardObjectsByBoardId.get(placementBoardRef.current?.board_id ?? ''),
+          state.branchById,
+          zoneId
+        ),
+        order
+      );
+    };
     // Sends one zone write; false (after telling the user) when it was dropped or failed.
     const writeZone = useStableCallback(
       async (ticket: BoardWriteTicket | null, action: string, send: () => Promise<unknown>) => {
@@ -1146,7 +1226,7 @@ const SessionCanvasInner = forwardRef<SessionCanvasRef, SessionCanvasProps>(
       }
     );
 
-    // Every switch is one request: arranged layouts save the zone with its card order; free also saves each card's shown position.
+    // Every switch is one request: arranged layouts save the zone with its card order; free also saves each card's shown position; list saves only the layout.
     const handleZoneLayoutChange = useStableCallback(
       async (
         objectId: string,
@@ -1157,15 +1237,67 @@ const SessionCanvasInner = forwardRef<SessionCanvasRef, SessionCanvasProps>(
         const zone = placementBoardRef.current?.objects?.[objectId];
         const zoneNode = shownNodesRef.current.find((node) => node.id === objectId);
         if (zone?.type !== 'zone' || !zoneNode || zoneLayoutOf(zone) === layout) return true;
+        const from = zoneLayoutOf(zone);
+
+        // To a list: the zone keeps its order and size, and its branches leave the canvas for rows.
+        if (layout === 'list') {
+          return writeZone(ticket, 'change the zone layout', () =>
+            client.service('boards').patch(board.board_id, {
+              _action: 'mergeObjectFields',
+              objects: { [objectId]: { layout } },
+            } as unknown as Partial<Board>)
+          );
+        }
+
+        const listMembers = from === 'list' ? listMembersOf(objectId, zone.order) : [];
+
+        // From a list to free: a row has no position worth keeping, so the cards are placed in list order.
+        if (from === 'list' && layout === 'free') {
+          const sessionsByBranch = agorStore.getState().sessionsByBranch;
+          const plan = planZoneListAsFree(
+            zone.width,
+            listMembers.map((member) => ({
+              id: member.branchId,
+              height: estimatedBranchCardHeight(
+                (sessionsByBranch.get(member.branchId) ?? EMPTY_SESSIONS).filter(
+                  (session) => !session.archived
+                ).length
+              ),
+            }))
+          );
+          const positions: Record<string, { x: number; y: number }> = {};
+          for (const member of listMembers) {
+            const position = plan.positions.get(member.branchId);
+            if (position) positions[member.objectId] = position;
+          }
+          // The zone grows to hold the cards, and never shrinks.
+          const fits = listMembers.length > 0;
+          const width = fits ? Math.max(zone.width, plan.contentWidth) : zone.width;
+          const height = fits ? Math.max(zone.height, plan.contentHeight) : zone.height;
+          return writeZone(ticket, 'change the zone layout', () =>
+            client.service('boards').patch(board.board_id, {
+              _action: 'placeZoneEntities',
+              objectId,
+              size: { width, height },
+              positions,
+            } as unknown as Partial<Board>)
+          );
+        }
+
         // A free zone's saved order is stale: its cards read in the order they sit.
-        const shownZone = isAutoZoneLayout(zoneLayoutOf(zone))
+        const shownZone = isAutoZoneLayout(from)
           ? zoneNode
           : { ...zoneNode, data: { ...zoneNode.data, order: undefined } };
         const children = zoneGridOrder(shownZone, pinnedNodesOf(objectId), {
           storedPositionOf: (nodeId) => livePlacementOf(nodeId)?.position,
           heldOrderOf: (zoneId) => heldZoneOrdersRef.current.get(zoneId),
         });
-        const order = children.map((node) => node.id);
+        // From a list, its branches lead in the order the list showed them; cards follow.
+        const listed = new Set(listMembers.map((member) => member.branchId));
+        const order = [
+          ...listed,
+          ...children.map((node) => node.id).filter((id) => !listed.has(id)),
+        ];
 
         if (layout === 'free') {
           const positions: Record<string, { x: number; y: number }> = {};
@@ -1293,6 +1425,78 @@ const SessionCanvasInner = forwardRef<SessionCanvasRef, SessionCanvasProps>(
       }
     );
 
+    // A list row is dragged with native drag-and-drop, since a branch in a list zone has no canvas node to drag.
+    // The canvas takes the drop wherever it lands: another zone re-parents the branch, empty canvas unpins it there.
+    const handleWorktreeRowDragOver = (event: React.DragEvent<HTMLDivElement>) => {
+      if (!event.dataTransfer.types.includes(ZONE_WORKTREE_DRAG_MIME)) return;
+      // Accepting the drag here is what makes the drop below fire.
+      event.preventDefault();
+      event.dataTransfer.dropEffect = canMutateBoard ? 'move' : 'none';
+    };
+    const handleWorktreeRowDrop = useStableCallback((event: React.DragEvent<HTMLDivElement>) => {
+      const drag = readZoneWorktreeDrag(event.dataTransfer);
+      if (!drag) return;
+      event.preventDefault();
+      const instance = reactFlowInstanceRef.current;
+      const ticket = boardGuard.capture();
+      if (!board || !client || !instance || !ticket) return;
+      const drop = instance.screenToFlowPosition({ x: event.clientX, y: event.clientY });
+      const target = findZoneAtPosition(drop, boardObjectsAsShown(board.objects));
+      // Inside its own zone a row only reorders, which the list handles row to row.
+      if (target?.zoneId === drag.sourceZoneId) return;
+      // The row may be stale: act only on the placement as it is now.
+      const placement = livePlacementOf(drag.branchId);
+      if (placement?.object_id !== drag.objectId || placement.zone_id !== drag.sourceZoneId) return;
+      // The card's corner goes where the pointer is: relative to the zone it joins, or on the board.
+      const zoneOrigin = target
+        ? (shownNodesRef.current.find((node) => node.id === target.zoneId)?.position ?? {
+            x: target.zoneData.x,
+            y: target.zoneData.y,
+          })
+        : undefined;
+      const position = zoneOrigin ? { x: drop.x - zoneOrigin.x, y: drop.y - zoneOrigin.y } : drop;
+      void (async () => {
+        try {
+          const saved = await boardGuard.write(ticket, () =>
+            client
+              .service('board-objects')
+              .patch(drag.objectId, { position, zone_id: target?.zoneId ?? null })
+          );
+          if (!saved) {
+            boardGuard.warnDropped("Couldn't save the move, because the board reloaded.");
+            return;
+          }
+        } catch (error) {
+          showError(formatActionError('move the branch', error, { idempotent: true }));
+          return;
+        }
+        // Entering a zone runs its trigger, exactly as dropping the branch's card on it does.
+        const trigger = target?.zoneData.trigger;
+        if (!target || !trigger) return;
+        if (trigger.behavior === 'always_new') {
+          try {
+            const { session } = (await client
+              .service(`branches/${drag.branchId}/fire-zone-trigger`)
+              .create({ zoneId: target.zoneId })) as { session: Session };
+            const warning = getSessionCreationWarning(session);
+            if (warning) showWarning(warning, { duration: 10 });
+          } catch (error) {
+            showError(formatActionError("run the zone's trigger", error, { idempotent: false }));
+          }
+        } else {
+          setBranchTriggerModal({
+            actionId: ++nextBranchTriggerActionIdRef.current,
+            branchId: drag.branchId as BranchID,
+            zoneName: target.zoneData.label,
+            zoneId: target.zoneId,
+            trigger,
+            sessions: agorStore.getState().sessionsByBranch.get(drag.branchId) ?? EMPTY_SESSIONS,
+            ticket,
+          });
+        }
+      })();
+    });
+
     // Board objects hook
     const { getBoardObjectNodes, buildObjectNode, batchUpdateObjectPositions, deleteObject } =
       useBoardObjects({
@@ -1309,6 +1513,8 @@ const SessionCanvasInner = forwardRef<SessionCanvasRef, SessionCanvasProps>(
         guard: boardGuard,
         onWriteFailed: resyncBoardNodes,
         onZoneLayoutChange: handleZoneLayoutChange,
+        onOpenWorktreeCard: handleOpenWorktreeCard,
+        onSessionClick,
       });
 
     // Extract zone labels - memoized to only change when labels actually change
@@ -1444,6 +1650,10 @@ const SessionCanvasInner = forwardRef<SessionCanvasRef, SessionCanvasProps>(
             warnInvalidZoneRef('branch', entityId, invalidZoneId, reason),
         });
         const zoneObj = validZoneParentId ? board?.objects?.[validZoneParentId] : undefined;
+        // A list zone shows its branches as rows inside the zone (ZoneWorktreeList),
+        // so they get no card on the canvas. A stale zone reference has no valid
+        // parent and falls through to a free card: a deleted zone strands nothing.
+        if (zoneObj?.type === 'zone' && zoneLayoutOf(zoneObj) === 'list') return;
         const zoneColor =
           zoneObj && zoneObj.type === 'zone'
             ? zoneObj.borderColor || zoneObj.color // Backwards compat: borderColor first, then fall back to deprecated color
@@ -1711,7 +1921,35 @@ const SessionCanvasInner = forwardRef<SessionCanvasRef, SessionCanvasProps>(
           // logical-id mismatches in the future.
           node = allNodes.find((n) => n.data?.artifactId === nodeId);
         }
+        // A branch in a list zone is a row inside the zone, not a node: go to its zone.
+        let viaListZone = false;
+        if (!node) {
+          const zoneId = agorStore
+            .getState()
+            .boardObjectsByBoardId.get(placementBoardRef.current?.board_id ?? '')
+            ?.find((row) => row.branch_id === nodeId)?.zone_id;
+          node = zoneId ? instance.getNode(zoneId) : undefined;
+          viaListZone = !!node;
+        }
         if (!node) return false;
+        // Opening a session from a row must not move the camera while its zone is on screen.
+        if (viaListZone && subTarget?.ensureVisible) {
+          const zoneEl = document.querySelector(
+            `.react-flow__node[data-id="${CSS.escape(node.id)}"]`
+          );
+          const paneRect = zoneEl?.closest('.react-flow')?.getBoundingClientRect();
+          const zoneRect = zoneEl?.getBoundingClientRect();
+          if (
+            paneRect &&
+            zoneRect &&
+            zoneRect.left < Math.min(paneRect.right, document.documentElement.clientWidth) &&
+            zoneRect.right > Math.max(paneRect.left, 0) &&
+            zoneRect.top < Math.min(paneRect.bottom, document.documentElement.clientHeight) &&
+            zoneRect.bottom > Math.max(paneRect.top, 0)
+          ) {
+            return true;
+          }
+        }
         const absPos = getNodeAbsolutePosition(node, allNodes);
         const width = node.width ?? 500;
         const height = node.height ?? 200;
@@ -3548,6 +3786,8 @@ const SessionCanvasInner = forwardRef<SessionCanvasRef, SessionCanvasProps>(
         <div
           ref={reactFlowWrapperRef}
           className={boardCssClass || undefined}
+          onDragOver={handleWorktreeRowDragOver}
+          onDrop={handleWorktreeRowDrop}
           style={{
             width: '100%',
             height: '100%',
@@ -4072,6 +4312,61 @@ const SessionCanvasInner = forwardRef<SessionCanvasRef, SessionCanvasProps>(
             }}
           />
         )}
+
+        {/* The full card of a branch pinned to a list zone, opened from its row.
+            The card is the surface: the modal supplies only the backdrop, the
+            portal and Esc, so its own panel, padding and close button are
+            stripped. It closes on a backdrop click or Esc. */}
+        {worktreeCardBranchId &&
+          (() => {
+            const branch = branches.find((b) => b.branch_id === worktreeCardBranchId);
+            return (
+              <Modal
+                open={worktreeCardOpen && !!branch}
+                onCancel={() => setWorktreeCardOpen(false)}
+                afterClose={() => setWorktreeCardBranchId(null)}
+                footer={null}
+                closable={false}
+                centered
+                // The card sets its own width (wider with a session peek open).
+                width="fit-content"
+                styles={{
+                  container: { padding: 0, background: 'transparent', boxShadow: 'none' },
+                  body: { padding: 0, overflow: 'visible' },
+                }}
+                destroyOnHidden
+              >
+                {branch && (
+                  <WorktreeCardModal
+                    data={{
+                      branch,
+                      repo: repoById.get(branch.repo_id),
+                      boardId: board?.board_id ?? null,
+                      currentUserId,
+                      selectedSessionId,
+                      isActiveUrlTarget: branch.branch_id === activeUrlTargetBranchId,
+                      onTaskClick,
+                      onSessionClick,
+                      onCreateSession: onCreateSessionForBranch,
+                      onForkSession,
+                      onSpawnSession,
+                      onArchiveOrDelete: onArchiveOrDeleteBranch,
+                      onOpenSettings: onOpenBranch,
+                      onOpenSessionSettings: onOpenSettings,
+                      onOpenTerminal,
+                      onStartEnvironment,
+                      onStopEnvironment,
+                      onViewLogs,
+                      onNukeEnvironment,
+                      onExecuteScheduleNow,
+                      showDragHandle: false,
+                      client,
+                    }}
+                  />
+                )}
+              </Modal>
+            );
+          })()}
       </div>
     );
   }

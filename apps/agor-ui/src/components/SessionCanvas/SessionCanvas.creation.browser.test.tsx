@@ -32,6 +32,8 @@ it('renders an asynchronously created branch in its zone without remounting the 
         width: 1400,
         height: 700,
         label: 'Coding Tasks',
+        // A zone that stores no layout is a list, which shows a row, not this card.
+        layout: 'free',
       },
     },
   } as unknown as Board;

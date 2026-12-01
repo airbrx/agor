@@ -11,6 +11,7 @@
  * one board's bucket: a patch to another board's objects leaves this board's
  * array reference untouched, so the subscription doesn't fire.
  */
+import { orderZoneListEntities } from '@agor/core/utils/zone-layout';
 import type { Board, BoardEntityObject, Branch, Repo, Session } from '@agor-live/client';
 import { SessionStatus } from '@agor-live/client';
 import { boardIdForSession } from '../utils/boardIdForSession';
@@ -148,6 +149,113 @@ export function makeBranchesForBoardSelector(
     }
     return branches;
   };
+}
+
+/**
+ * A branch pinned to a zone: the board-object carrying the membership plus the
+ * branch it points at. `objectId` addresses `board-objects` writes; `branchId`
+ * is the id a zone's `order` lists the branch by (its canvas node id).
+ */
+export interface ZoneMember {
+  objectId: string;
+  branchId: string;
+  branch: Branch;
+  /** ISO time the branch joined the zone; absent on memberships older than the field. */
+  zoneAddedAt?: string;
+}
+
+const EMPTY_ZONE_MEMBERS: ZoneMember[] = Object.freeze([] as ZoneMember[]) as ZoneMember[];
+
+/**
+ * The branches pinned to one zone, in board-object order (see
+ * `orderZoneMembers` for the order a list zone shows).
+ *
+ * The board-object bucket is already filtered server-side to what the viewer
+ * may see, so a list zone's rows and count need no extra access check here.
+ * Archived branches are skipped: an archived branch's card leaves the canvas,
+ * so its row leaves the list the same way (`branchById` keeps archived rows).
+ */
+export function zoneMembersOf(
+  objects: readonly BoardEntityObject[] | undefined,
+  branchById: AgorState['branchById'],
+  zoneId: string
+): ZoneMember[] {
+  if (!objects?.length) return EMPTY_ZONE_MEMBERS;
+  const members: ZoneMember[] = [];
+  for (const bo of objects) {
+    if (bo.zone_id !== zoneId || !bo.branch_id) continue;
+    const branch = branchById.get(bo.branch_id);
+    if (!branch || branch.archived) continue;
+    members.push({
+      objectId: bo.object_id,
+      branchId: bo.branch_id,
+      branch,
+      zoneAddedAt: bo.zone_added_at,
+    });
+  }
+  return members.length ? members : EMPTY_ZONE_MEMBERS;
+}
+
+/**
+ * Subscribe to one zone's members. The store runs every selector on every
+ * patch, so the last result is reused while the board's objects and the branch
+ * map are the same references; a branch patch elsewhere still yields a fresh
+ * array, so pass `zoneMembersEqual` to `useStoreWithEqualityFn`: the zone then
+ * re-renders only when its membership, a member branch, or a join time
+ * changes. A null zone id subscribes to nothing (zones that are not lists).
+ */
+export function makeZoneMembersSelector(
+  boardId: string | null | undefined,
+  zoneId: string | null | undefined
+): (s: AgorState) => ZoneMember[] {
+  let last:
+    | {
+        objects: BoardEntityObject[] | undefined;
+        branchById: AgorState['branchById'];
+        members: ZoneMember[];
+      }
+    | undefined;
+  return (s) => {
+    if (!boardId || !zoneId) return EMPTY_ZONE_MEMBERS;
+    const objects = s.boardObjectsByBoardId.get(boardId);
+    if (!last || last.objects !== objects || last.branchById !== s.branchById) {
+      last = {
+        objects,
+        branchById: s.branchById,
+        members: zoneMembersOf(objects, s.branchById, zoneId),
+      };
+    }
+    return last.members;
+  };
+}
+
+export function zoneMembersEqual(a: readonly ZoneMember[], b: readonly ZoneMember[]): boolean {
+  return (
+    a === b ||
+    (a.length === b.length &&
+      a.every(
+        (member, index) =>
+          member.objectId === b[index].objectId &&
+          member.branch === b[index].branch &&
+          member.zoneAddedAt === b[index].zoneAddedAt
+      ))
+  );
+}
+
+/** A zone's members in the order a list zone shows them (see `orderZoneListEntities`). */
+export function orderZoneMembers(
+  members: readonly ZoneMember[],
+  zoneOrder: readonly string[] | undefined
+): ZoneMember[] {
+  return orderZoneListEntities(
+    zoneOrder,
+    members.map((member) => ({
+      id: member.branchId,
+      zoneAddedAt: member.zoneAddedAt,
+      name: member.branch.name,
+      member,
+    }))
+  ).map((item) => item.member);
 }
 
 /**

@@ -5,6 +5,7 @@
 import type { ZoneLayout } from '@agor/core/types';
 import {
   isAutoZoneLayout,
+  reorderZoneListEntities,
   ZONE_GRID_MIN_COLUMN_WIDTH,
   ZONE_GRID_PADDING,
   ZONE_MIN_HEIGHT,
@@ -28,6 +29,7 @@ import {
   MoreOutlined,
   SettingOutlined,
   UnlockOutlined,
+  UnorderedListOutlined,
   VerticalAlignBottomOutlined,
   VerticalAlignTopOutlined,
 } from '@ant-design/icons';
@@ -48,13 +50,22 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import { NodeResizeControl, NodeResizer, ResizeControlVariant, useViewport } from 'reactflow';
 import { useConnectionState, useMutationGate } from '../../../contexts/ConnectionContext';
 import type { BoardWriteResult } from '../../../hooks/useBoardMutationGuard';
+import { agorStore, useStoreWithEqualityFn } from '../../../store/agorStore';
 import { type BoardWriteTicket, hasBoardWriteTicketEnded } from '../../../store/boardMutationGuard';
+import {
+  makeZoneMembersSelector,
+  orderZoneMembers,
+  type ZoneMember,
+  zoneMembersEqual,
+} from '../../../store/selectors';
 import { VISUALLY_HIDDEN_STYLE } from '../../../utils/accessibility';
+import { useThemedModal } from '../../../utils/modal';
 import { getContrastingTextColor } from '../../../utils/theme';
 import { getUserInitials } from '../../UserIdentityAvatar';
 import { DeleteZoneModal } from './DeleteZoneModal';
 import { STALE_DRAFT_TITLE, useCopyDraft } from './staleDraft';
 import { ZoneConfigModal } from './ZoneConfigModal';
+import { ZoneWorktreeList } from './ZoneWorktreeList';
 import type { LayerOp } from './zOrder';
 import { toTranslucentZoneFill, ZONE_CONTENT_OPACITY } from './zoneAppearance';
 import { effectiveLabelFontSize, statusFontSizeFor } from './zoneFontSize';
@@ -78,6 +89,18 @@ const getColorPalette = (token: ReturnType<typeof theme.useToken>['token']) => [
 
 type ZoneBoardObject = Extract<BoardObject, { type: 'zone' }>;
 type BoardObjectUpdateResult = BoardWriteResult | undefined | Promise<BoardWriteResult | undefined>;
+
+/**
+ * Height a list zone keeps for its label, status and paddings; the rest of the
+ * zone is the list. An over-estimate only shortens the scroll area.
+ */
+const ZONE_LIST_CHROME = 96;
+/** The list never gets shorter than two rows, however short the zone. */
+const ZONE_LIST_MIN_HEIGHT = 84;
+/** Gap between a zone and a branch removed from its list, which lands just below it. */
+const ZONE_LIST_REMOVED_GAP = 24;
+/** How long a reordered list shows its new order while the save is unconfirmed. */
+const ZONE_LIST_ORDER_HOLD_MS = 15000;
 
 /**
  * ZoneNode - Resizable rectangle for organizing sessions visually
@@ -114,10 +137,28 @@ interface ZoneNodeData extends Omit<ZoneBoardObject, 'type'> {
   canEdit?: boolean;
   /** Number of other zones whose rectangles intersect this zone. */
   overlappingZoneCount?: number;
-  /** Switch between free, row, column and grid under the ticket captured when chosen. */
+  /** Switch between free, list, row, column and grid under the ticket captured when chosen. */
   onLayoutChange?: (
     objectId: string,
     layout: ZoneLayout,
+    ticket: BoardWriteTicket | null
+  ) => Promise<boolean>;
+  /** The zone's board; scopes a list zone's subscription to its pinned branches. */
+  boardId?: string;
+  /** List zones: open a pinned branch's full card in a modal. The branch stays pinned. */
+  onOpenWorktreeCard?: (branchId: string) => void;
+  /** List zones: open one of a pinned branch's sessions. */
+  onSessionClick?: (sessionId: string) => void;
+  /** List zones: unpin a branch and place its card at a board position, in one write. */
+  onWorktreeDetachAt?: (
+    objectId: string,
+    position: { x: number; y: number },
+    ticket: BoardWriteTicket | null
+  ) => void | Promise<void>;
+  /** List zones: save the zone's order after a row is dragged to a new place. */
+  onListOrderChange?: (
+    objectId: string,
+    order: string[],
     ticket: BoardWriteTicket | null
   ) => Promise<boolean>;
   /** Whether each relative layer operation would change persisted order. */
@@ -179,6 +220,12 @@ const ZONE_LAYOUT_OPTIONS: Array<{
     description: 'Arrange cards in rows and columns',
     icon: <AppstoreOutlined />,
   },
+  {
+    layout: 'list',
+    label: 'List',
+    description: 'Show branches as compact rows',
+    icon: <UnorderedListOutlined />,
+  },
 ];
 
 const ZoneNodeComponent = ({ data, selected }: { data: ZoneNodeData; selected?: boolean }) => {
@@ -236,6 +283,71 @@ const ZoneNodeComponent = ({ data, selected }: { data: ZoneNodeData; selected?: 
   const mutationGate = useMutationGate();
   const { authGeneration } = useConnectionState();
   const mutationDisabled = !mutationGate.canMutate || data.canEdit === false;
+
+  const layout = zoneLayoutOf(data);
+  const isList = layout === 'list';
+  // A list zone's pinned branches. Other layouts subscribe to nothing: their
+  // branches are cards on the canvas.
+  const zoneMembersSelector = useMemo(
+    () => makeZoneMembersSelector(data.boardId, isList ? data.objectId : null),
+    [data.boardId, data.objectId, isList]
+  );
+  const zoneMembers = useStoreWithEqualityFn(agorStore, zoneMembersSelector, zoneMembersEqual);
+  // A reorder shows at once and holds until the zone's saved order matches it.
+  const [heldOrder, setHeldOrder] = useState<string[] | null>(null);
+  const shownOrder = heldOrder ?? data.order;
+  const listMembers = useMemo(
+    () => orderZoneMembers(zoneMembers, shownOrder),
+    [zoneMembers, shownOrder]
+  );
+  useEffect(() => {
+    if (!heldOrder) return;
+    const saved = data.order;
+    if (saved?.length === heldOrder.length && saved.every((id, i) => id === heldOrder[i])) {
+      setHeldOrder(null);
+    }
+  }, [heldOrder, data.order]);
+  const { confirm } = useThemedModal();
+
+  const handleListReorder = (
+    movedBranchId: string,
+    targetBranchId: string,
+    place: 'before' | 'after'
+  ) => {
+    if (mutationDisabled || !data.onListOrderChange) return;
+    const next = reorderZoneListEntities(
+      listMembers.map((member) => member.branchId),
+      shownOrder,
+      movedBranchId,
+      targetBranchId,
+      place
+    );
+    if (!next) return;
+    const release = () => setHeldOrder((current) => (current === next ? null : current));
+    setHeldOrder(next);
+    // A fallback only: the hold normally ends when the saved order arrives or the save fails.
+    setTimeout(release, ZONE_LIST_ORDER_HOLD_MS);
+    void data.onListOrderChange(data.objectId, next, captureTicket()).then((saved) => {
+      if (!saved) release();
+    });
+  };
+
+  // The X on a row has no drop point, so the freed card lands just below the
+  // zone, where it is visible, rather than at its stale stored position.
+  const handleListRemove = (member: ZoneMember) => {
+    if (mutationDisabled || !data.onWorktreeDetachAt) return;
+    // Captured as the confirmation opens: a board reload in between drops the write.
+    const ticket = captureTicket();
+    const position = { x: data.x, y: data.y + data.height + ZONE_LIST_REMOVED_GAP };
+    confirm({
+      title: `Remove ${member.branch.name} from this zone?`,
+      content: 'It returns to the board as a card, just below the zone.',
+      okText: 'Remove',
+      onOk: () => {
+        void data.onWorktreeDetachAt?.(member.objectId, position, ticket);
+      },
+    });
+  };
 
   // Inverse scale to keep toolbar at constant size regardless of zoom
   const scale = 1 / zoom;
@@ -386,7 +498,6 @@ const ZoneNodeComponent = ({ data, selected }: { data: ZoneNodeData; selected?: 
   // Sanitizing on read defends the DOM against bad fontSize data (negative,
   // non-finite, absurdly large) written via MCP/import.
   const labelFontSize = effectiveLabelFontSize(data.fontSize, token.fontSize);
-  const layout = zoneLayoutOf(data);
   const layoutOption =
     ZONE_LAYOUT_OPTIONS.find((option) => option.layout === layout) ?? ZONE_LAYOUT_OPTIONS[0];
   const layoutMenu: MenuProps = {
@@ -877,7 +988,7 @@ const ZoneNodeComponent = ({ data, selected }: { data: ZoneNodeData; selected?: 
             />
           )}
         </div>
-        {isAutoZoneLayout(layout) && (
+        {(isAutoZoneLayout(layout) || isList) && (
           // Not shown on the canvas: the toolbar is the visible control, but viewers never see it.
           <span style={VISUALLY_HIDDEN_STYLE}>{layoutOption.label} layout</span>
         )}
@@ -901,6 +1012,42 @@ const ZoneNodeComponent = ({ data, selected }: { data: ZoneNodeData; selected?: 
             }}
           >
             {data.status}
+          </div>
+        )}
+        {isList && (
+          // The rest of the zone is the list, scrolling inside the zone's own
+          // size. The frame ignores pointer events and the list takes them back
+          // for itself, so an empty list zone still lets clicks through.
+          <div
+            style={{
+              flex: 1,
+              minHeight: 0,
+              marginTop: token.marginXS,
+              display: 'flex',
+              flexDirection: 'column',
+            }}
+          >
+            {listMembers.length > 0 ? (
+              <ZoneWorktreeList
+                members={listMembers}
+                zoneId={data.objectId}
+                height={Math.max(ZONE_LIST_MIN_HEIGHT, data.height - ZONE_LIST_CHROME)}
+                canEdit={!mutationDisabled}
+                textColor={textColor}
+                onOpenWorktreeCard={data.onOpenWorktreeCard}
+                onSessionClick={data.onSessionClick}
+                onRemoveFromZone={handleListRemove}
+                onReorder={handleListReorder}
+              />
+            ) : (
+              <Flex align="center" justify="center" style={{ flex: 1, minHeight: 0 }}>
+                <Typography.Text
+                  style={{ color: textColor, opacity: 0.5, fontSize: token.fontSizeSM }}
+                >
+                  Drag a branch here
+                </Typography.Text>
+              </Flex>
+            )}
           </div>
         )}
       </div>

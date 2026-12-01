@@ -47,12 +47,16 @@ interface UseBoardObjectsProps {
    * store's board (and again after the reconnect, when the reply was lost).
    */
   onWriteFailed?: (error: unknown) => void;
-  /** Switch a zone between free, row, column and grid (see `ZoneNodeData.onLayoutChange`). */
+  /** Switch a zone between free, list, row, column and grid (see `ZoneNodeData.onLayoutChange`). */
   onZoneLayoutChange?: (
     objectId: string,
     layout: ZoneLayout,
     ticket: BoardWriteTicket | null
   ) => Promise<boolean>;
+  /** List zones: open a pinned branch's full card in a modal (see `ZoneNodeData`). */
+  onOpenWorktreeCard?: (branchId: string) => void;
+  /** List zones: open one of a pinned branch's sessions. */
+  onSessionClick?: (sessionId: string) => void;
 }
 
 type ZoneEntry = [string, Extract<BoardObject, { type: 'zone' }>];
@@ -81,6 +85,8 @@ export const useBoardObjects = ({
   guard,
   onWriteFailed,
   onZoneLayoutChange,
+  onOpenWorktreeCard,
+  onSessionClick,
 }: UseBoardObjectsProps) => {
   // Use ref to avoid recreating callbacks when board changes
   const boardRef = useRef(board);
@@ -205,6 +211,61 @@ export const useBoardObjects = ({
         );
       } catch (error) {
         showError(formatActionError('reorder the zone', error, { idempotent: true }));
+      }
+    },
+    [client, showError]
+  );
+
+  /**
+   * Save a list zone's order after a row is dragged to a new place: one narrow
+   * merge of the zone's `order`, the write arranged zones use for a reorder.
+   * Resolves whether it saved; a dropped or failed write tells the user.
+   */
+  const saveZoneOrder = useCallback(
+    async (objectId: string, order: string[], ticket: BoardWriteTicket | null) => {
+      if (!client) return false;
+      if (!guardRef.current.isCurrent(ticket)) {
+        guardRef.current.warnDropped();
+        return false;
+      }
+      try {
+        // No await between the check above and this request.
+        await client.service('boards').patch(ticket.boardId, {
+          _action: 'mergeObjectFields',
+          objects: { [objectId]: { order } },
+        } as unknown as Partial<Board>);
+        return true;
+      } catch (error) {
+        showError(formatActionError('reorder the list', error, { idempotent: true }));
+        return false;
+      }
+    },
+    [client, showError]
+  );
+
+  /**
+   * Unpin a branch from a list zone and place its card at a board position in
+   * one PATCH. A list row has no position of its own to keep: without a new
+   * one the card would reappear at its stale stored placement.
+   */
+  const detachWorktreeAt = useCallback(
+    async (
+      objectId: string,
+      position: { x: number; y: number },
+      ticket: BoardWriteTicket | null
+    ) => {
+      if (!client) return;
+      if (!guardRef.current.isCurrent(ticket)) {
+        guardRef.current.warnDropped();
+        return;
+      }
+      try {
+        // No await between the check above and this request.
+        await client.service('board-objects').patch(objectId, { position, zone_id: null });
+      } catch (error) {
+        showError(
+          formatActionError('remove the branch from the zone', error, { idempotent: true })
+        );
       }
     },
     [client, showError]
@@ -494,6 +555,11 @@ export const useBoardObjects = ({
           layout: objectData.type === 'zone' ? objectData.layout : undefined,
           order: objectData.type === 'zone' ? objectData.order : undefined,
           onLayoutChange: onZoneLayoutChange,
+          boardId: boardRef.current?.board_id,
+          onOpenWorktreeCard,
+          onSessionClick,
+          onWorktreeDetachAt: detachWorktreeAt,
+          onListOrderChange: saveZoneOrder,
           pinnedItemCount,
           canEdit,
           overlappingZoneCount:
@@ -533,6 +599,10 @@ export const useBoardObjects = ({
       onEditMarkdown,
       onZoneDraftLost,
       onZoneLayoutChange,
+      onOpenWorktreeCard,
+      onSessionClick,
+      detachWorktreeAt,
+      saveZoneOrder,
       canEdit,
       guard.capture,
       artifactGuard.capture,

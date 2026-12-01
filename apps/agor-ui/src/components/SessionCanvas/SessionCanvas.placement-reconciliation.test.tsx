@@ -137,6 +137,8 @@ const board = {
   board_id: BOARD_ID,
   name: 'Disposable placement geometry fixture',
   objects: {
+    // Free zones, stated: these tests are about placing cards on the canvas, and
+    // a zone that stores no layout is a list (its branches are rows, not cards).
     [IMPLEMENTING_ZONE_ID]: {
       type: 'zone',
       x: 1740,
@@ -144,6 +146,7 @@ const board = {
       width: 1100,
       height: 720,
       label: 'Implementing',
+      layout: 'free',
     },
     [REVIEWING_ZONE_ID]: {
       type: 'zone',
@@ -152,6 +155,7 @@ const board = {
       width: 740,
       height: 720,
       label: 'Reviewing',
+      layout: 'free',
     },
     'artifact-large': {
       type: 'artifact',
@@ -1855,5 +1859,208 @@ describe('SessionCanvas authoritative zone placement reconciliation', () => {
       parentId: REVIEWING_ZONE_ID,
       position: { x: 40, y: 260 },
     });
+  });
+});
+
+describe('SessionCanvas list zones', () => {
+  type ZoneData = {
+    beginBoardWrite: () => unknown;
+    onLayoutChange: (objectId: string, layout: string, ticket: unknown) => Promise<boolean>;
+  };
+  const zoneData = (id: string) => (currentNode(id) as FlowNode & { data: ZoneData }).data;
+
+  /** The fixture board with the Implementing zone's layout replaced (undefined stores none). */
+  const boardWithImplementing = (zone: Record<string, unknown>) =>
+    ({
+      ...board,
+      objects: {
+        ...board.objects,
+        [IMPLEMENTING_ZONE_ID]: { ...board.objects?.[IMPLEMENTING_ZONE_ID], ...zone },
+      },
+    }) as unknown as Board;
+  const listBoard = boardWithImplementing({ layout: undefined });
+
+  const mockClient = () => {
+    const patch = vi.fn(async () => ({}));
+    const create = vi.fn(async () => ({ session: { session_id: 'session-new' } }));
+    const service = vi.fn((_path: string) => ({ patch, create }));
+    return { client: { service } as unknown as AgorClient, patch, create, service };
+  };
+
+  /** Drop a list row's drag on the canvas at a screen point (the mocked flow maps it 1:1). */
+  async function dropRow(
+    at: { x: number; y: number },
+    payload = {
+      branchId: BRANCH_ID,
+      objectId: implementingPlacement.object_id,
+      sourceZoneId: IMPLEMENTING_ZONE_ID,
+    }
+  ) {
+    const canvas = screen.getByTestId('react-flow').parentElement as HTMLElement;
+    const type = 'application/x-agor-zone-worktree';
+    const event = new MouseEvent('drop', {
+      bubbles: true,
+      cancelable: true,
+      clientX: at.x,
+      clientY: at.y,
+    });
+    Object.defineProperty(event, 'dataTransfer', {
+      value: { types: [type], getData: () => JSON.stringify(payload) },
+    });
+    await act(async () => {
+      canvas.dispatchEvent(event);
+    });
+  }
+
+  beforeEach(() => {
+    flowProps = null;
+    setRealtimeAuthorityScope(`${adminUser.user_id}:admin:1`);
+    agorStore.setState({
+      ...EMPTY_MAPS,
+      repoById: new Map([[repo.repo_id, repo]]),
+      branchById: new Map([[BRANCH_ID, branch]]),
+      userById: new Map([[adminUser.user_id, adminUser]]),
+      boardObjectsByBoardId: new Map([[BOARD_ID, [implementingPlacement]]]),
+      coverage: new Map([[boardScopeKey(BOARD_ID), loadedPartition()]]),
+    });
+  });
+
+  it('gives a branch pinned to a list zone no card, and gives it one again when the zone is free', async () => {
+    const { client } = mockClient();
+    const view = renderCanvas(client, listBoard);
+    await act(async () => {});
+    // A zone that stores no layout is a list: the branch is a row inside the zone.
+    expect(flowProps?.nodes.some((node) => node.id === BRANCH_ID)).toBe(false);
+    expect(currentNode(IMPLEMENTING_ZONE_ID).type).toBe('zone');
+
+    view.rerenderBoard(boardWithImplementing({ layout: 'list' }));
+    await act(async () => {});
+    expect(flowProps?.nodes.some((node) => node.id === BRANCH_ID)).toBe(false);
+
+    view.rerenderBoard(board);
+    await act(async () => {});
+    expect(currentNode(BRANCH_ID)).toMatchObject({ parentId: IMPLEMENTING_ZONE_ID });
+  });
+
+  it('switches a list zone to free in one write that places its branches inside the zone', async () => {
+    const { client, patch, service } = mockClient();
+    renderCanvas(client, listBoard);
+    await act(async () => {});
+    const zone = zoneData(IMPLEMENTING_ZONE_ID);
+
+    await act(async () => {
+      expect(await zone.onLayoutChange(IMPLEMENTING_ZONE_ID, 'free', zone.beginBoardWrite())).toBe(
+        true
+      );
+    });
+
+    expect(service).toHaveBeenCalledWith('boards');
+    expect(patch).toHaveBeenCalledTimes(1);
+    // Stored row positions are stale, so the card is planned under the zone header;
+    // the zone, already big enough, keeps its size.
+    expect(patch).toHaveBeenCalledWith(BOARD_ID, {
+      _action: 'placeZoneEntities',
+      objectId: IMPLEMENTING_ZONE_ID,
+      size: { width: 1100, height: 720 },
+      positions: { [implementingPlacement.object_id]: { x: 20, y: 80 } },
+    });
+  });
+
+  it('switches a list zone to an arranged layout with its branches in the order the list showed', async () => {
+    const { client, patch } = mockClient();
+    renderCanvas(client, listBoard);
+    await act(async () => {});
+    const zone = zoneData(IMPLEMENTING_ZONE_ID);
+
+    await act(async () => {
+      await zone.onLayoutChange(IMPLEMENTING_ZONE_ID, 'grid', zone.beginBoardWrite());
+    });
+
+    expect(patch).toHaveBeenCalledTimes(1);
+    expect(patch).toHaveBeenCalledWith(BOARD_ID, {
+      _action: 'mergeObjectFields',
+      objects: { [IMPLEMENTING_ZONE_ID]: { layout: 'grid', order: [BRANCH_ID] } },
+    });
+  });
+
+  it('switches a zone to a list by saving only its layout', async () => {
+    const { client, patch } = mockClient();
+    renderCanvas(client, board);
+    await act(async () => {});
+    const zone = zoneData(IMPLEMENTING_ZONE_ID);
+
+    await act(async () => {
+      await zone.onLayoutChange(IMPLEMENTING_ZONE_ID, 'list', zone.beginBoardWrite());
+    });
+
+    expect(patch).toHaveBeenCalledTimes(1);
+    expect(patch).toHaveBeenCalledWith(BOARD_ID, {
+      _action: 'mergeObjectFields',
+      objects: { [IMPLEMENTING_ZONE_ID]: { layout: 'list' } },
+    });
+  });
+
+  it('moves a row dropped on another zone into it and runs that zone trigger', async () => {
+    const { client, patch, create, service } = mockClient();
+    const triggerBoard = {
+      ...listBoard,
+      objects: {
+        ...listBoard.objects,
+        [REVIEWING_ZONE_ID]: {
+          ...listBoard.objects?.[REVIEWING_ZONE_ID],
+          trigger: { behavior: 'always_new', template: 'Review {{ branch.name }}' },
+        },
+      },
+    } as unknown as Board;
+    renderCanvas(client, triggerBoard);
+    await act(async () => {});
+
+    // Reviewing starts at (2890, 80): the card's corner lands under the pointer, relative to it.
+    await dropRow({ x: 3000, y: 300 });
+
+    expect(service).toHaveBeenCalledWith('board-objects');
+    expect(patch).toHaveBeenCalledTimes(1);
+    expect(patch).toHaveBeenCalledWith(implementingPlacement.object_id, {
+      position: { x: 110, y: 220 },
+      zone_id: REVIEWING_ZONE_ID,
+    });
+    await waitFor(() => expect(create).toHaveBeenCalledWith({ zoneId: REVIEWING_ZONE_ID }));
+    expect(service).toHaveBeenCalledWith(`branches/${BRANCH_ID}/fire-zone-trigger`);
+  });
+
+  it('unpins a row dropped on empty canvas at the drop point, and runs no trigger', async () => {
+    const { client, patch, create } = mockClient();
+    renderCanvas(client, listBoard);
+    await act(async () => {});
+
+    await dropRow({ x: 400, y: 1500 });
+
+    expect(patch).toHaveBeenCalledWith(implementingPlacement.object_id, {
+      position: { x: 400, y: 1500 },
+      zone_id: null,
+    });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('writes nothing for a row dropped back in its own zone, a stale row, or an unloaded board', async () => {
+    const { client, patch } = mockClient();
+    renderCanvas(client, listBoard);
+    await act(async () => {});
+
+    // Inside Implementing, (1740, 80) to (2840, 800): the list itself handles reordering.
+    await dropRow({ x: 1800, y: 400 });
+    // The branch has since left the zone the row was dragged from.
+    await dropRow(
+      { x: 3000, y: 300 },
+      {
+        branchId: BRANCH_ID,
+        objectId: implementingPlacement.object_id,
+        sourceZoneId: 'zone-it-left',
+      }
+    );
+    act(() => agorStore.getState().resetBoardPartitions());
+    await dropRow({ x: 3000, y: 300 });
+
+    expect(patch).not.toHaveBeenCalled();
   });
 });

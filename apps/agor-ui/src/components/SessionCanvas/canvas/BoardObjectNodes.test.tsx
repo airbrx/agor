@@ -1,11 +1,13 @@
-import type { BoardComment } from '@agor-live/client';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import type { BoardComment, BoardEntityObject, Branch, Session } from '@agor-live/client';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App as AntApp } from 'antd';
 import type { ReactNode } from 'react';
 import { ReactFlowProvider } from 'reactflow';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConnectionProvider } from '../../../contexts/ConnectionContext';
+import { agorStore } from '../../../store/agorStore';
 import { CommentNode, ZoneNode } from './BoardObjectNodes';
+import { ZONE_WORKTREE_DRAG_MIME } from './ZoneWorktreeList';
 
 const zoneConfigModalRenderSpy = vi.hoisted(() => vi.fn());
 const { copySpy } = vi.hoisted(() => ({ copySpy: vi.fn(async (_text: string) => true) }));
@@ -40,8 +42,14 @@ function renderZone(
     onUpdate?: ReturnType<typeof vi.fn>;
     beginBoardWrite?: ReturnType<typeof vi.fn>;
     onDraftLost?: ReturnType<typeof vi.fn>;
-    layout?: 'free' | 'row' | 'column' | 'grid';
+    layout?: 'free' | 'row' | 'column' | 'grid' | 'list';
     onLayoutChange?: ReturnType<typeof vi.fn>;
+    order?: string[];
+    boardId?: string;
+    onOpenWorktreeCard?: ReturnType<typeof vi.fn>;
+    onSessionClick?: ReturnType<typeof vi.fn>;
+    onWorktreeDetachAt?: ReturnType<typeof vi.fn>;
+    onListOrderChange?: (objectId: string, order: string[], ticket: unknown) => Promise<boolean>;
   }
 ) {
   const wrapper = ({ children }: { children: ReactNode }) => (
@@ -70,6 +78,12 @@ function renderZone(
         onDraftLost: extra?.onDraftLost,
         layout: extra?.layout,
         onLayoutChange: extra?.onLayoutChange,
+        order: extra?.order,
+        boardId: extra?.boardId,
+        onOpenWorktreeCard: extra?.onOpenWorktreeCard,
+        onSessionClick: extra?.onSessionClick,
+        onWorktreeDetachAt: extra?.onWorktreeDetachAt,
+        onListOrderChange: extra?.onListOrderChange,
       }}
     />,
     { wrapper }
@@ -122,7 +136,7 @@ describe('ZoneNode compact toolbar', () => {
 
   it('ignores choosing the layout the zone already has', async () => {
     const onLayoutChange = vi.fn(async () => {});
-    renderZone(vi.fn(), CONNECTED, { onLayoutChange });
+    renderZone(vi.fn(), CONNECTED, { layout: 'free', onLayoutChange });
 
     fireEvent.click(screen.getByRole('button', { name: 'Zone layout: Free' }));
     fireEvent.click(await screen.findByText('Place cards anywhere'));
@@ -130,8 +144,21 @@ describe('ZoneNode compact toolbar', () => {
     expect(onLayoutChange).not.toHaveBeenCalled();
   });
 
+  it('treats a zone that stores no layout as a list, and offers every other layout', async () => {
+    const ticket = { boardId: 'board-1' };
+    const onLayoutChange = vi.fn(async () => {});
+    renderZone(vi.fn(), CONNECTED, { beginBoardWrite: vi.fn(() => ticket), onLayoutChange });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Zone layout: List' }));
+    fireEvent.click(await screen.findByText('Show branches as compact rows'));
+    expect(onLayoutChange).not.toHaveBeenCalled();
+
+    fireEvent.click(await screen.findByText('Place cards anywhere'));
+    await waitFor(() => expect(onLayoutChange).toHaveBeenCalledWith('zone-1', 'free', ticket));
+  });
+
   it('shows the same layout icon in the toolbar whatever the layout', () => {
-    for (const layout of ['free', 'row', 'column', 'grid'] as const) {
+    for (const layout of ['free', 'row', 'column', 'grid', 'list'] as const) {
       const { unmount } = renderZone(vi.fn(), CONNECTED, {
         layout,
         onLayoutChange: vi.fn(async () => {}),
@@ -159,8 +186,13 @@ describe('ZoneNode compact toolbar', () => {
     expect(label).toHaveStyle({ position: 'absolute', width: '1px', height: '1px' });
     unmount();
 
-    renderZone(vi.fn(), CONNECTED, { canEdit: false });
+    const free = renderZone(vi.fn(), CONNECTED, { canEdit: false, layout: 'free' });
     expect(screen.queryByText(/ layout$/)).not.toBeInTheDocument();
+    free.unmount();
+
+    // A list zone, stored or by default, is announced too.
+    renderZone(vi.fn(), CONNECTED, { canEdit: false });
+    expect(screen.getByText('List layout')).toBeInTheDocument();
   });
 
   it('uses native keyboard-focusable buttons for common actions', () => {
@@ -210,6 +242,169 @@ function renderComment(comment: BoardComment) {
   );
   return render(<CommentNode data={{ comment, replyCount: 0 }} />, { wrapper });
 }
+
+describe('ZoneNode list layout', () => {
+  const BOARD = 'board-1';
+  const branch = (id: string, name: string, archived = false) =>
+    ({ branch_id: id, name, archived }) as unknown as Branch;
+  const pinned = (branchId: string, zoneId: string, zoneAddedAt?: string) =>
+    ({
+      object_id: `bo-${branchId}`,
+      board_id: BOARD,
+      branch_id: branchId,
+      entity_type: 'branch',
+      zone_id: zoneId,
+      zone_added_at: zoneAddedAt,
+      position: { x: 0, y: 0 },
+    }) as unknown as BoardEntityObject;
+  const session = (id: string, branchId: string, title: string) =>
+    ({ session_id: id, branch_id: branchId, title, status: 'idle' }) as unknown as Session;
+
+  beforeEach(() => {
+    agorStore.setState({
+      branchById: new Map(
+        [
+          branch('older', 'older-branch'),
+          branch('newer', 'newer-branch'),
+          branch('placed', 'placed-branch'),
+          branch('gone', 'archived-branch', true),
+          branch('elsewhere', 'other-zone-branch'),
+        ].map((row) => [row.branch_id, row])
+      ),
+      boardObjectsByBoardId: new Map([
+        [
+          BOARD,
+          [
+            pinned('older', 'zone-1', '2026-01-01T00:00:00.000Z'),
+            pinned('placed', 'zone-1', '2026-03-01T00:00:00.000Z'),
+            pinned('newer', 'zone-1', '2026-02-01T00:00:00.000Z'),
+            pinned('gone', 'zone-1', '2026-04-01T00:00:00.000Z'),
+            pinned('elsewhere', 'zone-2', '2026-05-01T00:00:00.000Z'),
+          ],
+        ],
+      ]),
+      sessionsByBranch: new Map([['newer', [session('s-1', 'newer', 'Fix the flaky test')]]]),
+    });
+  });
+  afterEach(() => {
+    agorStore.setState({
+      branchById: new Map(),
+      boardObjectsByBoardId: new Map(),
+      sessionsByBranch: new Map(),
+    });
+  });
+
+  const rowNames = () =>
+    screen
+      .getAllByRole('button', { name: /^(Expand|Collapse) / })
+      .map((row) => row.getAttribute('aria-label')?.split(';')[0].replace(/^\w+ /, ''));
+
+  it('shows its pinned branches as rows: new arrivals first, then the order it stores', () => {
+    renderZone(vi.fn(), CONNECTED, { boardId: BOARD, order: ['placed', 'card-7'] });
+
+    expect(rowNames()).toEqual(['newer-branch', 'older-branch', 'placed-branch']);
+    expect(screen.queryByText('archived-branch')).not.toBeInTheDocument();
+    expect(screen.queryByText('other-zone-branch')).not.toBeInTheDocument();
+    expect(screen.queryByText('Drag a branch here')).not.toBeInTheDocument();
+  });
+
+  it('shows no rows in any other layout, where the branches are cards on the canvas', () => {
+    for (const layout of ['free', 'row', 'column', 'grid'] as const) {
+      const { unmount } = renderZone(vi.fn(), CONNECTED, { boardId: BOARD, layout });
+      expect(screen.queryByRole('button', { name: /^Expand / })).not.toBeInTheDocument();
+      expect(screen.queryByText('Drag a branch here')).not.toBeInTheDocument();
+      unmount();
+    }
+  });
+
+  it('expands a row to its sessions and opens the one clicked', () => {
+    const onSessionClick = vi.fn();
+    renderZone(vi.fn(), CONNECTED, { boardId: BOARD, onSessionClick });
+
+    fireEvent.click(screen.getByRole('button', { name: /^Expand newer-branch; 1 sessions/ }));
+    fireEvent.click(screen.getByRole('button', { name: /^Open session: Fix the flaky test/ }));
+
+    expect(onSessionClick).toHaveBeenCalledWith('s-1');
+  });
+
+  it('opens the branch card from the row without expanding it', () => {
+    const onOpenWorktreeCard = vi.fn();
+    renderZone(vi.fn(), CONNECTED, { boardId: BOARD, onOpenWorktreeCard });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open card for older-branch' }));
+
+    expect(onOpenWorktreeCard).toHaveBeenCalledWith('older');
+    expect(screen.queryByRole('button', { name: /^Collapse / })).not.toBeInTheDocument();
+  });
+
+  it('removes a branch only after confirming, placing its card just below the zone', async () => {
+    const ticket = { boardId: BOARD };
+    const onWorktreeDetachAt = vi.fn();
+    renderZone(vi.fn(), CONNECTED, {
+      boardId: BOARD,
+      beginBoardWrite: vi.fn(() => ticket),
+      onWorktreeDetachAt,
+    });
+
+    const row = screen.getByRole('button', { name: /^Expand older-branch/ });
+    fireEvent.mouseEnter(row.parentElement as HTMLElement);
+    fireEvent.click(screen.getByRole('button', { name: 'Remove older-branch from zone' }));
+    expect(onWorktreeDetachAt).not.toHaveBeenCalled();
+
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Remove' }));
+
+    await waitFor(() =>
+      expect(onWorktreeDetachAt).toHaveBeenCalledWith('bo-older', { x: 0, y: 324 }, ticket)
+    );
+  });
+
+  it('saves a new order when a row is dropped on another row of the zone', async () => {
+    const ticket = { boardId: BOARD };
+    const onListOrderChange = vi.fn(async () => true);
+    renderZone(vi.fn(), CONNECTED, {
+      boardId: BOARD,
+      order: ['placed', 'card-7'],
+      beginBoardWrite: vi.fn(() => ticket),
+      onListOrderChange,
+    });
+    const dataTransfer = {
+      types: [ZONE_WORKTREE_DRAG_MIME],
+      setData: vi.fn(),
+      getData: vi.fn(),
+      effectAllowed: '',
+      dropEffect: '',
+    };
+    const dragged = screen.getByRole('button', { name: /^Expand placed-branch/ });
+    const target = screen.getByRole('button', { name: /^Expand newer-branch/ });
+
+    fireEvent.dragStart(dragged, { dataTransfer });
+    // jsdom rows have no height, so the pointer is never above a row's middle: the drop lands after it.
+    fireEvent.dragOver(target, { dataTransfer, clientY: 10 });
+    fireEvent.drop(target, { dataTransfer, clientY: 10 });
+    fireEvent.dragEnd(dragged, { dataTransfer });
+
+    await waitFor(() =>
+      expect(onListOrderChange).toHaveBeenCalledWith(
+        'zone-1',
+        ['newer', 'placed', 'older', 'card-7'],
+        ticket
+      )
+    );
+    // The new order shows at once, before the board's saved order arrives.
+    expect(rowNames()).toEqual(['newer-branch', 'placed-branch', 'older-branch']);
+  });
+
+  it('lets a viewer read the list but not change it', () => {
+    renderZone(vi.fn(), CONNECTED, { boardId: BOARD, canEdit: false });
+
+    const row = screen.getByRole('button', { name: /^Expand older-branch/ });
+    expect(row).toHaveAttribute('draggable', 'false');
+    fireEvent.mouseEnter(row.parentElement as HTMLElement);
+    expect(screen.queryByRole('button', { name: /^Remove / })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Open card for older-branch' })).toBeInTheDocument();
+  });
+});
 
 describe('CommentNode reconnect rehydration', () => {
   // A comment can rehydrate from a partial payload on reconnect before its
