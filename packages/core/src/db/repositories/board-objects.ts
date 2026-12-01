@@ -410,6 +410,8 @@ export class BoardObjectRepository {
         data: {
           position: data.position,
           zone_id: data.zone_id,
+          // An object created already pinned joins its zone now.
+          ...(data.zone_id ? { zone_added_at: new Date().toISOString() } : {}),
         },
       };
 
@@ -461,6 +463,8 @@ export class BoardObjectRepository {
           data: {
             position,
             zone_id: existingData.zone_id,
+            // A move within the zone is not a new arrival.
+            ...(existingData.zone_added_at ? { zone_added_at: existingData.zone_added_at } : {}),
           },
         })
         .where(eq(boardObjects.object_id, objectId))
@@ -510,7 +514,11 @@ export class BoardObjectRepository {
         const data = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
         if (data.zone_id !== zoneId) continue;
         const position = positions[row.object_id];
-        const next = { position, zone_id: data.zone_id };
+        const next = {
+          position,
+          zone_id: data.zone_id,
+          ...(data.zone_added_at ? { zone_added_at: data.zone_added_at } : {}),
+        };
         await update(this.db, boardObjects)
           .set({ data: next })
           .where(eq(boardObjects.object_id, row.object_id))
@@ -547,12 +555,22 @@ export class BoardObjectRepository {
       const existingData =
         typeof existing.data === 'string' ? JSON.parse(existing.data) : existing.data;
 
+      // Convert null to undefined for consistency
+      const nextZoneId = zoneId === null ? undefined : zoneId;
+      // Entering a different zone (or being pinned for the first time) is a new
+      // arrival; re-pinning to the same zone keeps its time; unpinning drops it.
+      const zoneAddedAt = !nextZoneId
+        ? undefined
+        : existingData.zone_id === nextZoneId && existingData.zone_added_at
+          ? existingData.zone_added_at
+          : new Date().toISOString();
+
       await update(this.db, boardObjects)
         .set({
           data: {
             position: existingData.position,
-            // Convert null to undefined for consistency
-            zone_id: zoneId === null ? undefined : zoneId,
+            zone_id: nextZoneId,
+            ...(zoneAddedAt ? { zone_added_at: zoneAddedAt } : {}),
           },
         })
         .where(eq(boardObjects.object_id, objectId))
@@ -679,6 +697,7 @@ export class BoardObjectRepository {
       entity_type: entityType,
       position: data.position,
       zone_id: data.zone_id,
+      zone_added_at: data.zone_added_at,
       created_at: new Date(row.created_at).toISOString(),
     };
   }

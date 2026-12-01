@@ -1,11 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_ZONE_LAYOUT,
+  isAutoZoneLayout,
   orderZoneEntities,
+  orderZoneListEntities,
   planZoneGrid,
+  planZoneListAsFree,
   readZoneGridOrder,
+  reorderZoneListEntities,
   sanitizeZoneOrder,
   ZONE_GRID_HEADER,
   ZONE_GRID_PADDING,
+  ZONE_LAYOUTS,
   ZONE_MIN_HEIGHT,
   zoneGridColumns,
   zoneGridDropIndex,
@@ -16,13 +22,131 @@ import {
 const items = (heights: number[]) => heights.map((height, i) => ({ id: `b${i}`, height }));
 
 describe('zoneLayoutOf', () => {
-  it('treats missing and unknown layouts as free', () => {
-    expect(zoneLayoutOf(undefined)).toBe('free');
-    expect(zoneLayoutOf({})).toBe('free');
-    expect(zoneLayoutOf({ layout: 'masonry' as never })).toBe('free');
-    expect(zoneLayoutOf({ layout: 'grid' })).toBe('grid');
-    expect(zoneLayoutOf({ layout: 'row' })).toBe('row');
-    expect(zoneLayoutOf({ layout: 'column' })).toBe('column');
+  it('treats missing and unknown layouts as the deployment default, a list', () => {
+    expect(DEFAULT_ZONE_LAYOUT).toBe('list');
+    expect(zoneLayoutOf(undefined)).toBe(DEFAULT_ZONE_LAYOUT);
+    expect(zoneLayoutOf({})).toBe(DEFAULT_ZONE_LAYOUT);
+    expect(zoneLayoutOf({ layout: 'masonry' as never })).toBe(DEFAULT_ZONE_LAYOUT);
+  });
+
+  it('reads every stored layout as itself, so a zone set to free stays free', () => {
+    for (const layout of ZONE_LAYOUTS) expect(zoneLayoutOf({ layout })).toBe(layout);
+    expect(zoneLayoutOf({ layout: 'free' })).toBe('free');
+    expect(zoneLayoutOf({ layout: 'list' })).toBe('list');
+  });
+});
+
+describe('isAutoZoneLayout', () => {
+  it('counts only the layouts that place cards in slots', () => {
+    expect(ZONE_LAYOUTS.filter(isAutoZoneLayout)).toEqual(['row', 'column', 'grid']);
+    expect(isAutoZoneLayout('list')).toBe(false);
+    expect(isAutoZoneLayout('free')).toBe(false);
+  });
+});
+
+describe('orderZoneListEntities', () => {
+  const member = (id: string, zoneAddedAt?: string, name = id) => ({ id, zoneAddedAt, name });
+
+  it('shows branches the zone has not ordered newest first', () => {
+    const ordered = orderZoneListEntities(undefined, [
+      member('old', '2026-01-01T00:00:00.000Z'),
+      member('new', '2026-03-01T00:00:00.000Z'),
+      member('mid', '2026-02-01T00:00:00.000Z'),
+    ]);
+    expect(ordered.map((item) => item.id)).toEqual(['new', 'mid', 'old']);
+  });
+
+  it('puts memberships with no join time after dated ones, by name', () => {
+    const ordered = orderZoneListEntities(
+      [],
+      [
+        member('z', undefined, 'zebra'),
+        member('dated', '2026-01-01T00:00:00.000Z'),
+        member('a', undefined, 'apple'),
+      ]
+    );
+    expect(ordered.map((item) => item.id)).toEqual(['dated', 'a', 'z']);
+  });
+
+  it('keeps the stored order below new arrivals and ignores ids no longer in the zone', () => {
+    const ordered = orderZoneListEntities(
+      ['c', 'gone', 'card-1', 'a'],
+      [
+        member('a', '2026-03-01T00:00:00.000Z'),
+        member('fresh', '2026-01-01T00:00:00.000Z'),
+        member('c', '2026-02-01T00:00:00.000Z'),
+      ]
+    );
+    expect(ordered.map((item) => item.id)).toEqual(['fresh', 'c', 'a']);
+  });
+});
+
+describe('planZoneListAsFree', () => {
+  // A free zone shows branch cards at their own width, whatever the slot.
+  const CARD_WIDTH = 500;
+  const overlaps = (plan: ReturnType<typeof planZoneListAsFree>, heights: number[]) => {
+    const boxes = heights.map((height, i) => ({ ...plan.positions.get(`b${i}`)!, height }));
+    return boxes.some((a, i) =>
+      boxes.some(
+        (b, j) =>
+          i < j &&
+          a.x < b.x + CARD_WIDTH &&
+          b.x < a.x + CARD_WIDTH &&
+          a.y < b.y + b.height &&
+          b.y < a.y + a.height
+      )
+    );
+  };
+
+  it('lays the cards out in list order without overlap at any zone width', () => {
+    const heights = [200, 420, 260, 200, 330, 200, 200];
+    for (const zoneWidth of [300, 540, 700, 1080, 1500, 1620, 2400, 5400]) {
+      const plan = planZoneListAsFree(zoneWidth, items(heights));
+      expect(plan.columnWidth).toBeGreaterThanOrEqual(CARD_WIDTH);
+      expect(overlaps(plan, heights)).toBe(false);
+      expect(plan.positions.get('b0')).toEqual({ x: ZONE_GRID_PADDING, y: ZONE_GRID_HEADER });
+      expect(plan.contentWidth).toBeGreaterThanOrEqual(
+        Math.max(...[...plan.positions.values()].map((p) => p.x)) + CARD_WIDTH
+      );
+    }
+  });
+
+  it('uses one column for a single card or a zone narrower than two cards', () => {
+    expect(new Set(planZoneListAsFree(2000, items([200])).columns.values())).toEqual(new Set([0]));
+    expect(new Set(planZoneListAsFree(700, items([200, 200, 200])).columns.values())).toEqual(
+      new Set([0])
+    );
+    expect(new Set(planZoneListAsFree(1080, items([200, 200, 200])).columns.values())).toEqual(
+      new Set([0, 1])
+    );
+  });
+});
+
+describe('reorderZoneListEntities', () => {
+  it('places the moved branch before or after the row it was dropped on', () => {
+    expect(reorderZoneListEntities(['a', 'b', 'c'], undefined, 'c', 'a', 'before')).toEqual([
+      'c',
+      'a',
+      'b',
+    ]);
+    expect(reorderZoneListEntities(['a', 'b', 'c'], undefined, 'a', 'b', 'after')).toEqual([
+      'b',
+      'a',
+      'c',
+    ]);
+  });
+
+  it('keeps ids the zone listed but the list does not show, after the shown ones', () => {
+    expect(
+      reorderZoneListEntities(['a', 'b'], ['card-1', 'a', 'hidden', 'b'], 'b', 'a', 'before')
+    ).toEqual(['b', 'a', 'card-1', 'hidden']);
+  });
+
+  it('writes nothing when the drop leaves the order as shown', () => {
+    expect(reorderZoneListEntities(['a', 'b', 'c'], undefined, 'b', 'a', 'after')).toBeUndefined();
+    expect(reorderZoneListEntities(['a', 'b', 'c'], undefined, 'b', 'c', 'before')).toBeUndefined();
+    expect(reorderZoneListEntities(['a', 'b'], undefined, 'a', 'a', 'after')).toBeUndefined();
+    expect(reorderZoneListEntities(['a', 'b'], undefined, 'x', 'a', 'after')).toBeUndefined();
   });
 });
 

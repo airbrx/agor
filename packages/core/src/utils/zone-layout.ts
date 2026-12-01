@@ -6,11 +6,24 @@
  * heights; those positions are display-only and are never written back. The
  * zone keeps its card order as one list of ids, so reordering or switching
  * layouts is a single write of the zone.
+ *
+ * `list` zones are not arranged: they keep their stored size like a free zone
+ * and show pinned branches as compact rows inside the zone frame, so none of
+ * the slot planning below applies to them.
  */
 import type { BoardPosition, ZoneBoardObject, ZoneLayout } from '../types/board.js';
 import { BRANCH_CARD_HEIGHT, BRANCH_CARD_WIDTH } from './board-placement.js';
 
-export const ZONE_LAYOUTS: readonly ZoneLayout[] = ['free', 'row', 'column', 'grid'];
+export const ZONE_LAYOUTS: readonly ZoneLayout[] = ['free', 'row', 'column', 'grid', 'list'];
+
+/**
+ * The layout of a zone that stores none (or an unknown one). Upstream's is
+ * `free`; this deployment's zones have always shown their branches as a list
+ * and store no layout, so `list` keeps them as they are without a data
+ * migration. Choosing Free therefore has to store `layout: 'free'` explicitly,
+ * which every switch path does (`placeZoneEntities`, `mergeObjectFields`).
+ */
+export const DEFAULT_ZONE_LAYOUT: ZoneLayout = 'list';
 
 /** Board grid step; every computed top and pitch snaps to it. */
 export const ZONE_GRID_STEP = 20;
@@ -27,16 +40,17 @@ export const ZONE_GRID_HEADER = 80;
 export const ZONE_MIN_WIDTH = BRANCH_CARD_WIDTH + 2 * ZONE_GRID_PADDING;
 export const ZONE_MIN_HEIGHT = ZONE_GRID_HEADER + BRANCH_CARD_HEIGHT + ZONE_GRID_PADDING;
 
-export type AutoZoneLayout = Exclude<ZoneLayout, 'free'>;
+/** Layouts that place pinned canvas nodes in computed slots. `free` and `list` do not. */
+export type AutoZoneLayout = Exclude<ZoneLayout, 'free' | 'list'>;
 
-/** The zone's layout, treating missing or unknown values as `free`. */
+/** The zone's layout, treating missing or unknown values as `DEFAULT_ZONE_LAYOUT`. */
 export function zoneLayoutOf(zone: Pick<ZoneBoardObject, 'layout'> | undefined): ZoneLayout {
   const layout = zone?.layout;
-  return layout === 'row' || layout === 'column' || layout === 'grid' ? layout : 'free';
+  return ZONE_LAYOUTS.includes(layout as ZoneLayout) ? (layout as ZoneLayout) : DEFAULT_ZONE_LAYOUT;
 }
 
 export function isAutoZoneLayout(layout: ZoneLayout): layout is AutoZoneLayout {
-  return layout !== 'free';
+  return layout === 'row' || layout === 'column' || layout === 'grid';
 }
 
 const snapUp = (value: number) => Math.ceil(value / ZONE_GRID_STEP) * ZONE_GRID_STEP;
@@ -163,6 +177,25 @@ export function planZoneGrid(
   };
 }
 
+/**
+ * Where a list zone's branches go when it switches to free. A list row has no
+ * position worth keeping, so the cards are laid out in list order with the
+ * arranged-zone planner: as many columns as fit the zone at the card's own
+ * width (a free zone shows cards at that width, so narrower slots would
+ * overlap), or one column when the zone is narrower than two cards. The plan's
+ * content size says how big the zone must be to hold them.
+ */
+export function planZoneListAsFree(
+  zoneWidth: number,
+  items: readonly ZoneGridPlanItem[]
+): ZoneGridPlan {
+  const pitch = ZONE_GRID_COLUMN_WIDTH + ZONE_GRID_GAP;
+  const fit = Math.floor((zoneWidth - 2 * ZONE_GRID_PADDING + ZONE_GRID_GAP) / pitch);
+  return fit >= ZONE_GRID_MIN_COLUMNS && items.length >= ZONE_GRID_MIN_COLUMNS
+    ? planZoneGrid('grid', zoneWidthFor(fit), items)
+    : planZoneGrid('column', Math.max(zoneWidth, ZONE_MIN_WIDTH), items);
+}
+
 const byId = (a: { id: string }, b: { id: string }) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 /**
@@ -253,4 +286,68 @@ export function orderZoneEntities<T extends ZoneGridOrderItem>(
     byItemId.delete(id);
   }
   return [...listed, ...readZoneGridOrder(zoneWidth, [...byItemId.values()])];
+}
+
+export interface ZoneListOrderItem {
+  /** The id a zone's `order` lists the entity by (a branch's node id is its branch id). */
+  id: string;
+  /** When the entity joined the zone; absent on memberships older than the field. */
+  zoneAddedAt?: string;
+  /** Tie-break for entities with no join time. */
+  name: string;
+}
+
+/**
+ * The order a list zone shows its branches: ones the zone has not ordered yet
+ * come first, newest added first (those with no join time after them, by
+ * name), then the ones in the zone's stored order. A branch just dropped in
+ * therefore shows on top until someone drags it to a place of its own.
+ */
+export function orderZoneListEntities<T extends ZoneListOrderItem>(
+  zoneOrder: readonly string[] | undefined,
+  items: readonly T[]
+): T[] {
+  const unlisted = new Map(items.map((item) => [item.id, item]));
+  const listed: T[] = [];
+  for (const id of zoneOrder ?? []) {
+    const item = unlisted.get(id);
+    if (!item) continue;
+    listed.push(item);
+    unlisted.delete(id);
+  }
+  const fresh = [...unlisted.values()].sort((a, b) => {
+    // ISO timestamps compare chronologically as strings.
+    if (a.zoneAddedAt && b.zoneAddedAt && a.zoneAddedAt !== b.zoneAddedAt) {
+      return a.zoneAddedAt < b.zoneAddedAt ? 1 : -1;
+    }
+    if (a.zoneAddedAt && !b.zoneAddedAt) return -1;
+    if (!a.zoneAddedAt && b.zoneAddedAt) return 1;
+    return a.name.localeCompare(b.name) || byId(a, b);
+  });
+  return [...fresh, ...listed];
+}
+
+/**
+ * A list zone's order after one branch is dragged onto another's row: the
+ * displayed ids with `movedId` placed before or after `targetId`, followed by
+ * any other ids the zone already listed (cards, or branches this viewer cannot
+ * see), so those keep their place when the zone is arranged again. Returns
+ * undefined when nothing would change.
+ */
+export function reorderZoneListEntities(
+  displayedIds: readonly string[],
+  storedOrder: readonly string[] | undefined,
+  movedId: string,
+  targetId: string,
+  place: 'before' | 'after'
+): string[] | undefined {
+  if (movedId === targetId || !displayedIds.includes(movedId) || !displayedIds.includes(targetId)) {
+    return undefined;
+  }
+  const others = displayedIds.filter((id) => id !== movedId);
+  const at = others.indexOf(targetId) + (place === 'after' ? 1 : 0);
+  const next = [...others.slice(0, at), movedId, ...others.slice(at)];
+  if (next.every((id, index) => id === displayedIds[index])) return undefined;
+  const shown = new Set(next);
+  return [...next, ...(storedOrder ?? []).filter((id) => !shown.has(id))];
 }

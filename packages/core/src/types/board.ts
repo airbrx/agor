@@ -51,6 +51,14 @@ export interface BoardEntityObject {
   /** Zone this entity is pinned to (optional) */
   zone_id?: string;
 
+  /**
+   * ISO time this entity was last added to its current zone. Set when `zone_id`
+   * changes to a zone, kept across moves within it, dropped when unpinned. A
+   * list zone shows branches it has not ordered yet newest first by this.
+   * Absent on memberships older than the field.
+   */
+  zone_added_at?: string;
+
   /** Ephemeral PATCH correlation echoed in the response/event; never persisted or used for access. */
   placement_write_id?: string;
 
@@ -104,8 +112,10 @@ export interface ZoneTrigger {
 /**
  * How a zone places its pinned branches and cards. `free` keeps stored
  * positions; `row`, `column` and `grid` arrange them in display-only slots.
+ * `list` shows pinned branches as compact rows inside the zone instead of as
+ * cards on the canvas; cards pinned to a list zone stay free-positioned.
  */
-export type ZoneLayout = 'free' | 'row' | 'column' | 'grid';
+export type ZoneLayout = 'free' | 'row' | 'column' | 'grid' | 'list';
 
 /**
  * Zone rectangle object (for organizing sessions visually)
@@ -132,9 +142,12 @@ export interface ZoneBoardObject {
   fontSize?: number;
   /** Explicit stacking order. Falls back to the per-type default when unset. */
   zIndex?: number;
-  /** Placement of pinned entities. Missing means `free`. */
+  /** Placement of pinned entities. Missing means `DEFAULT_ZONE_LAYOUT` (see `utils/zone-layout`). */
   layout?: ZoneLayout;
-  /** Pinned branch and card node ids in the order an arranged layout shows them. */
+  /**
+   * Pinned branch and card node ids in the order an arranged layout shows them.
+   * A list zone shows unlisted branches first (newest added first), then these.
+   */
   order?: string[];
 }
 

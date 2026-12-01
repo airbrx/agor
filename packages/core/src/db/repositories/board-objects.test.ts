@@ -6,7 +6,7 @@
 
 import type { BoardID, BranchID, UUID } from '@agor/core/types';
 import { eq } from 'drizzle-orm';
-import { describe, expect } from 'vitest';
+import { afterEach, describe, expect, vi } from 'vitest';
 import { generateId } from '../../lib/ids';
 import type { Database } from '../client';
 import { deleteFrom } from '../database-wrapper';
@@ -1014,6 +1014,93 @@ describe('BoardObjectRepository.updateZone', () => {
       EntityNotFoundError
     );
   });
+});
+
+describe('BoardObjectRepository zone join time', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const at = (iso: string) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(iso));
+  };
+
+  dbTest(
+    'stamps an entity when it joins a zone and drops the stamp when unpinned',
+    async ({ db }) => {
+      const repo = await new RepoRepository(db).create(createRepoData());
+      const wtRepo = new BranchRepository(db);
+      const boRepo = new BoardObjectRepository(db);
+      const boardId = await createBoard(db);
+      const pinned = await wtRepo.create(
+        createBranchData({ repo_id: repo.repo_id, name: 'pinned' })
+      );
+      const loose = await wtRepo.create(createBranchData({ repo_id: repo.repo_id, name: 'loose' }));
+
+      at('2026-01-01T00:00:00.000Z');
+      const createdPinned = await boRepo.create({
+        board_id: boardId,
+        branch_id: pinned.branch_id,
+        position: { x: 0, y: 0 },
+        zone_id: 'zone-1',
+      });
+      const createdLoose = await boRepo.create({
+        board_id: boardId,
+        branch_id: loose.branch_id,
+        position: { x: 0, y: 0 },
+      });
+      expect(createdPinned.zone_added_at).toBe('2026-01-01T00:00:00.000Z');
+      expect(createdLoose.zone_added_at).toBeUndefined();
+
+      at('2026-01-02T00:00:00.000Z');
+      const joined = await boRepo.updateZone(createdLoose.object_id, 'zone-1');
+      expect(joined.zone_added_at).toBe('2026-01-02T00:00:00.000Z');
+
+      const unpinned = await boRepo.updateZone(createdLoose.object_id, null);
+      expect(unpinned.zone_added_at).toBeUndefined();
+      expect((await boRepo.findByObjectId(createdLoose.object_id))?.zone_added_at).toBeUndefined();
+    }
+  );
+
+  dbTest(
+    'keeps the join time across moves within the zone and renews it in another zone',
+    async ({ db }) => {
+      const repo = await new RepoRepository(db).create(createRepoData());
+      const boRepo = new BoardObjectRepository(db);
+      const boardId = await createBoard(db);
+      const branch = await new BranchRepository(db).create(
+        createBranchData({ repo_id: repo.repo_id })
+      );
+
+      at('2026-01-01T00:00:00.000Z');
+      const created = await boRepo.create({
+        board_id: boardId,
+        branch_id: branch.branch_id,
+        position: { x: 0, y: 0 },
+        zone_id: 'zone-1',
+      });
+
+      at('2026-02-01T00:00:00.000Z');
+      expect((await boRepo.updatePosition(created.object_id, { x: 5, y: 5 })).zone_added_at).toBe(
+        '2026-01-01T00:00:00.000Z'
+      );
+      const [moved] = await boRepo.updatePositions(boardId, 'zone-1', {
+        [created.object_id]: { x: 9, y: 9 },
+      });
+      expect(moved?.zone_added_at).toBe('2026-01-01T00:00:00.000Z');
+      expect((await boRepo.updateZone(created.object_id, 'zone-1')).zone_added_at).toBe(
+        '2026-01-01T00:00:00.000Z'
+      );
+      expect((await boRepo.findByObjectId(created.object_id))?.zone_added_at).toBe(
+        '2026-01-01T00:00:00.000Z'
+      );
+
+      expect((await boRepo.updateZone(created.object_id, 'zone-2')).zone_added_at).toBe(
+        '2026-02-01T00:00:00.000Z'
+      );
+    }
+  );
 });
 
 // ============================================================================

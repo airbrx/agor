@@ -1895,6 +1895,7 @@ export const boardObjects = sqliteTable(
       .$type<{
         position: { x: number; y: number };
         zone_id?: string; // Optional zone pinning
+        zone_added_at?: string; // ISO time it joined zone_id (list zones show newest first)
       }>()
       .notNull(),
   },
